@@ -1,0 +1,71 @@
+name: Build
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  pull_request:
+    paths-ignore: ["**.md"]
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: write
+jobs:
+  app:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BUILD_NUMBER: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Open the signing key
+        env:
+          KEY: ${{ secrets.SIGNING_KEY }}
+        run: bash tools/key.sh
+      - run: gradle :app:assembleRelease --console=plain
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(sed -n 's/.*versionName "\(.*\)"/\1/p' app/build.gradle)
+          F="Trip-Planning-$V-build-$BUILD_NUMBER.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$F"
+          gh release create "v$V-build-$BUILD_NUMBER" "$F" --target "$GITHUB_SHA" --title "Trip Planning $V (build $BUILD_NUMBER)" --notes "Open the APK below on an Android phone to install or update."
+  phone:
+    # runs the app on a test phone before anything is released
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Check the signing key opens
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          bash tools/key.sh
+      - run: gradle :app:assembleDebug --console=plain
+      - run: pip install websocket-client
+      - name: Let the emulator use the faster mode
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          cores: 4
+          disable-animations: true
+          script: python3 tools/phone_test.py
